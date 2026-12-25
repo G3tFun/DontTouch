@@ -19,7 +19,7 @@ Python: 3.9+
 
 import asyncio
 import hashlib
-import io
+import hmac
 import ipaddress
 import json
 import logging
@@ -31,6 +31,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from urllib.parse import parse_qsl
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -47,8 +48,10 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
+    BufferedInputFile,
+    WebAppInfo,
 )
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -58,8 +61,10 @@ from pydantic import BaseModel, Field
 # =============================================================================
 
 APP_NAME = "TreControl"
-APP_VERSION = "0.2.2"
+APP_VERSION = "0.2.5"
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+MINIAPP_URL = os.getenv("TRECONTROL_MINIAPP_URL", "").strip()
+MINIAPP_INITDATA_MAX_AGE = 600
 DB_PATH = Path(os.getenv("TRECONTROL_DB", "./data/trecontrol.sqlite3")).expanduser()
 API_HOST = os.getenv("TRECONTROL_API_HOST", "0.0.0.0")
 API_PORT = int(os.getenv("TRECONTROL_API_PORT", "8765"))
@@ -69,7 +74,7 @@ PAIR_BOOTSTRAP_TTL_SECONDS = int(os.getenv("TRECONTROL_BOOTSTRAP_TTL", "1800"))
 COMMAND_TIMEOUT_SECONDS = int(os.getenv("TRECONTROL_COMMAND_TIMEOUT", "180"))
 MAX_PENDING_COMMANDS = int(os.getenv("TRECONTROL_MAX_PENDING", "15"))
 MAX_SHELL_COMMAND_LENGTH = 3000
-MAX_RESULT_LENGTH = 12000
+MAX_RESULT_LENGTH = 7_400_000
 MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
 DEVICE_PAGE_SIZE = 8
 HISTORY_LIMIT = 15
@@ -133,8 +138,15 @@ COMMAND_TO_MODULE = {
     "start_control_session": "input_control",
     "list_processes": "processes",
     "list_files": "files",
+    "list_file_roots": "files",
     "open_settings_panel": "settings",
     "shell_exec": "shell",
+    "kill_process": "processes",
+    "file_read": "files",
+    "file_write": "files",
+    "file_mkdir": "files",
+    "file_rename": "files",
+    "file_delete": "files",
 }
 
 COMMAND_LABELS = {
@@ -144,8 +156,15 @@ COMMAND_LABELS = {
     "end_control_session": "Завершение сессии управления",
     "list_processes": "Список процессов",
     "list_files": "Список файлов",
+    "list_file_roots": "Список дисков и точек монтирования",
     "open_settings_panel": "Открытие настроек",
     "shell_exec": "Shell",
+    "kill_process": "Завершение процесса",
+    "file_read": "Чтение файла",
+    "file_write": "Сохранение файла",
+    "file_mkdir": "Создание папки",
+    "file_rename": "Переименование файла",
+    "file_delete": "Удаление файла",
 }
 
 
@@ -419,6 +438,12 @@ class CommandResultRequest(BaseModel):
     result_text: str = Field("", max_length=MAX_RESULT_LENGTH)
 
 
+class MiniAppCommandRequest(BaseModel):
+    action: str = Field(..., min_length=1, max_length=32)
+    payload: Dict[str, Any] = Field(default_factory=dict)
+    confirmed: bool = False
+
+
 # =============================================================================
 # API authentication and helpers
 # =============================================================================
@@ -452,6 +477,53 @@ def auth_device(
         device = db.execute("SELECT * FROM devices WHERE token_hash = ?", (token_hash,)).fetchone()
     if device is None:
         raise HTTPException(status_code=401, detail="Invalid device token")
+    return device
+
+
+def verify_miniapp_init_data(raw: str) -> Dict[str, Any]:
+    """Verify Telegram Mini App initData using the bot token; never trust client user IDs."""
+    if not BOT_TOKEN:
+        raise HTTPException(status_code=503, detail="Telegram bot is not configured")
+    if not raw or len(raw) > 8192:
+        raise HTTPException(status_code=401, detail="Telegram initData is missing or invalid")
+    try:
+        pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True)
+        values: Dict[str, str] = {}
+        for key, value in pairs:
+            if key in values:
+                raise ValueError("duplicate initData field")
+            values[key] = value
+        received_hash = values.pop("hash", "")
+        if not received_hash or not re.fullmatch(r"[0-9a-f]{64}", received_hash):
+            raise ValueError("missing hash")
+        data_check_string = "\n".join(f"{key}={value}" for key, value in sorted(values.items()))
+        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+        calculated = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated, received_hash):
+            raise ValueError("bad signature")
+        auth_date = int(values.get("auth_date", "0"))
+        now = int(time.time())
+        if auth_date <= 0 or auth_date > now + 60 or now - auth_date > MINIAPP_INITDATA_MAX_AGE:
+            raise ValueError("expired auth_date")
+        user = json.loads(values.get("user", "{}"))
+        tg_id = int(user.get("id", 0))
+        if tg_id <= 0:
+            raise ValueError("missing Telegram user")
+        return {"id": tg_id, "username": str(user.get("username", ""))[:64], "first_name": str(user.get("first_name", ""))[:64]}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Telegram initData validation failed") from exc
+
+
+def auth_miniapp(request: Request) -> Dict[str, Any]:
+    return verify_miniapp_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+
+
+def miniapp_device_or_404(tg_id: int, device_id: str) -> sqlite3.Row:
+    device = get_owned_device(tg_id, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
     return device
 
 
@@ -504,6 +576,161 @@ async def notify_command_timeout(owner_tg_id: int, device_name: str, kind: str) 
 @API.get("/health")
 def api_health() -> Dict[str, Any]:
     return {"service": APP_NAME, "version": APP_VERSION, "status": "ok", "time": int(time.time())}
+
+
+# =============================================================================
+# Telegram Mini App API — verified Telegram identity, read-only module flags
+# =============================================================================
+
+MINIAPP_ACTIONS: Dict[str, Tuple[str, str]] = {
+    "screenshot": ("take_screenshot", "screenshot"),
+    "processes": ("list_processes", "processes"),
+    "process_kill": ("kill_process", "processes"),
+    "files_roots": ("list_file_roots", "files"),
+    "files_list": ("list_files", "files"),
+    "files_read": ("file_read", "files"),
+    "files_write": ("file_write", "files"),
+    "files_mkdir": ("file_mkdir", "files"),
+    "files_rename": ("file_rename", "files"),
+    "files_delete": ("file_delete", "files"),
+    "message": ("get_messages", "messages"),
+    "shell": ("shell_exec", "shell"),
+    "settings": ("open_settings_panel", "settings"),
+}
+
+
+def miniapp_device_payload(device: sqlite3.Row) -> Dict[str, Any]:
+    last_seen = float(device["last_seen"]) if device["last_seen"] else None
+    return {
+        "id": device["device_id"],
+        "name": device_title(device),
+        "pc_name": device["pc_name"],
+        "os": device["os_name"],
+        "os_version": device["os_version"],
+        "architecture": device["architecture"],
+        "app_version": device["app_version"],
+        "online": device_is_online(device),
+        "last_seen": last_seen,
+        "created_at": float(device["created_at"]),
+        "modules": get_modules(device),
+    }
+
+
+@API.get("/v1/miniapp/bootstrap")
+async def miniapp_bootstrap(request: Request) -> Dict[str, Any]:
+    user = auth_miniapp(request)
+    with db_conn() as db:
+        rows = db.execute(
+            "SELECT * FROM devices WHERE owner_tg_id = ? ORDER BY created_at DESC",
+            (user["id"],),
+        ).fetchall()
+    devices = [miniapp_device_payload(row) for row in rows]
+    return {"user": user, "devices": devices, "server_time": int(time.time())}
+
+
+@API.get("/v1/miniapp/devices/{device_id}")
+async def miniapp_device_detail(device_id: str, request: Request) -> Dict[str, Any]:
+    user = auth_miniapp(request)
+    device = miniapp_device_or_404(user["id"], device_id)
+    return {"device": miniapp_device_payload(device)}
+
+
+@API.post("/v1/miniapp/devices/{device_id}/commands")
+async def miniapp_enqueue_command(device_id: str, body: MiniAppCommandRequest, request: Request) -> Dict[str, Any]:
+    user = auth_miniapp(request)
+    device = miniapp_device_or_404(user["id"], device_id)
+    if not device_is_online(device):
+        raise HTTPException(status_code=409, detail="Устройство не в сети.")
+    mapping = MINIAPP_ACTIONS.get(body.action)
+    if not mapping:
+        raise HTTPException(status_code=400, detail="Unsupported action")
+    kind, module_key = mapping
+    modules = get_modules(device)
+    if not modules.get(module_key, False):
+        raise HTTPException(status_code=403, detail=module_disabled_text(module_key))
+    payload = dict(body.payload or {})
+    requires_confirmation = body.action in {"process_kill", "files_write", "files_mkdir", "files_rename", "files_delete", "shell"}
+    if requires_confirmation and not body.confirmed:
+        raise HTTPException(status_code=400, detail="Требуется подтверждение действия.")
+
+    if body.action == "message":
+        title = clean_metadata(str(payload.get("title", "TreControl")), 80, "TreControl")
+        message = clean_metadata(str(payload.get("message", "")), 500)
+        if not message:
+            raise HTTPException(status_code=400, detail="Введите текст сообщения.")
+        payload = {"title": title, "message": message}
+    elif body.action == "shell":
+        command = str(payload.get("command", "")).strip()
+        if not command or len(command) > MAX_SHELL_COMMAND_LENGTH:
+            raise HTTPException(status_code=400, detail="Shell-команда пустая или слишком длинная.")
+        try:
+            requested_timeout = int(payload.get("timeout_seconds", 30))
+        except (TypeError, ValueError):
+            requested_timeout = 30
+        payload = {"command": command, "timeout_seconds": min(60, max(1, requested_timeout))}
+    elif body.action == "process_kill":
+        try:
+            pid = int(payload.get("pid", 0))
+        except (TypeError, ValueError):
+            pid = 0
+        if pid <= 1:
+            raise HTTPException(status_code=400, detail="Некорректный PID.")
+        payload = {"pid": pid}
+    elif body.action == "files_roots":
+        payload = {"format": "json"}
+    elif body.action == "files_list":
+        try:
+            offset = max(0, min(10_000_000, int(payload.get("offset", 0))))
+        except (TypeError, ValueError):
+            offset = 0
+        payload = {"path": str(payload.get("path", ""))[:4096], "format": "json", "offset": offset}
+    elif body.action == "files_read":
+        payload = {"path": str(payload.get("path", ""))[:4096], "format": "json"}
+    elif body.action in {"files_write", "files_mkdir", "files_rename", "files_delete"}:
+        safe_payload: Dict[str, Any] = {"path": str(payload.get("path", ""))[:4096]}
+        if body.action == "files_write":
+            content = str(payload.get("content", ""))
+            if len(content.encode("utf-8")) > 5 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Текстовый файл больше 5 MiB.")
+            safe_payload["content"] = content
+        if body.action == "files_mkdir":
+            safe_payload["name"] = clean_metadata(str(payload.get("name", "")), 240)
+        if body.action == "files_rename":
+            safe_payload["new_name"] = clean_metadata(str(payload.get("new_name", "")), 240)
+        if body.action == "files_delete":
+            safe_payload["recursive"] = True
+        payload = safe_payload
+        if body.action == "files_mkdir" and not payload.get("name"):
+            raise HTTPException(status_code=400, detail="Имя папки не указано.")
+        if body.action == "files_rename" and not payload.get("new_name"):
+            raise HTTPException(status_code=400, detail="Новое имя не указано.")
+    elif body.action == "processes":
+        payload = {"format": "json"}
+
+    payload["_trecontrol_source"] = "miniapp"
+    try:
+        command_id = enqueue_command(int(user["id"]), device_id, kind, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    return {"command_id": command_id, "status": "queued", "kind": kind}
+
+
+@API.get("/v1/miniapp/commands/{command_id}")
+async def miniapp_command_status(command_id: str, request: Request) -> Dict[str, Any]:
+    user = auth_miniapp(request)
+    with db_conn() as db:
+        row = db.execute(
+            "SELECT command_id, device_id, kind, status, result_text, created_at, updated_at "
+            "FROM commands WHERE command_id = ? AND owner_tg_id = ?",
+            (command_id, user["id"]),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Command not found")
+    return {
+        "command_id": row["command_id"], "device_id": row["device_id"], "kind": row["kind"],
+        "status": row["status"], "result_text": row["result_text"] or "",
+        "created_at": float(row["created_at"]), "updated_at": float(row["updated_at"]),
+    }
 
 
 @API.post("/v1/device/register")
@@ -783,13 +1010,15 @@ async def api_command_result(
         )
 
     audit(int(device["owner_tg_id"]), device["device_id"], "command_result", f"{command['kind']}:{body.status}")
-    title = "Выполнение завершено ✅" if body.status == "done" else "Ошибка выполнения ❌"
-    label = COMMAND_LABELS.get(command["kind"], command["kind"])
-    content = result_text.strip() or "(Устройство не вернуло текстовый результат.)"
-    await send_long_message(
-        int(device["owner_tg_id"]),
-        f"TreControl · {device_title(device)}\n{title}\nДействие: {label}\n\n{content}",
-    )
+    command_payload = json_loads(command["payload_json"], {})
+    if command_payload.get("_trecontrol_source") != "miniapp":
+        title = "Выполнение завершено ✅" if body.status == "done" else "Ошибка выполнения ❌"
+        label = COMMAND_LABELS.get(command["kind"], command["kind"])
+        content = result_text.strip() or "(Устройство не вернуло текстовый результат.)"
+        await send_long_message(
+            int(device["owner_tg_id"]),
+            f"TreControl · {device_title(device)}\n{title}\nДействие: {label}\n\n{content}",
+        )
     return {"status": "received"}
 
 
@@ -816,13 +1045,26 @@ async def api_screenshot(
         raise HTTPException(status_code=503, detail="Telegram bot is not ready")
 
     filename = "screenshot.png" if content_type == "image/png" else "screenshot.jpg"
-    buffer = io.BytesIO(data)
-    buffer.name = filename
-    await BOT.send_photo(
-        int(device["owner_tg_id"]),
-        photo=buffer,
-        caption=f"TreControl · {device_title(device)}\nСнимок экрана",
-    )
+    # aiogram 3 requires an InputFile wrapper for in-memory uploads; a bare
+    # BytesIO is not a supported upload type and can cause an HTTP 500 here.
+    photo = BufferedInputFile(data, filename=filename)
+    try:
+        await BOT.send_photo(
+            int(device["owner_tg_id"]),
+            photo=photo,
+            caption=f"TreControl · {device_title(device)}\nСнимок экрана",
+        )
+    except Exception as exc:
+        log.exception(
+            "Telegram screenshot delivery failed for device_id=%s owner_tg_id=%s",
+            device["device_id"], device["owner_tg_id"],
+        )
+        # Return a useful gateway error to the agent while keeping internal
+        # exception details in the VPS log, not in the public API response.
+        raise HTTPException(
+            status_code=502,
+            detail="Telegram не смог доставить снимок. Проверьте токен бота, доступность Telegram и серверный журнал.",
+        ) from exc
     audit(int(device["owner_tg_id"]), device["device_id"], "screenshot_sent", f"{len(data)} bytes")
     return {"status": "sent", "size": str(len(data))}
 
@@ -850,12 +1092,16 @@ class RenameDeviceState(StatesGroup):
 
 
 def main_menu() -> ReplyKeyboardMarkup:
+    keyboard = []
+    if MINIAPP_URL.startswith("https://"):
+        keyboard.append([KeyboardButton(text="Открыть TreControl", web_app=WebAppInfo(url=MINIAPP_URL))])
+    keyboard.extend([
+        [KeyboardButton(text="Мои устройства"), KeyboardButton(text="Новое устройство")],
+        [KeyboardButton(text="История"), KeyboardButton(text="Профиль")],
+        [KeyboardButton(text="Помощь")],
+    ])
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="Мои устройства"), KeyboardButton(text="Новое устройство")],
-            [KeyboardButton(text="История"), KeyboardButton(text="Профиль")],
-            [KeyboardButton(text="Помощь")],
-        ],
+        keyboard=keyboard,
         resize_keyboard=True,
         input_field_placeholder="Выберите раздел TreControl",
     )
