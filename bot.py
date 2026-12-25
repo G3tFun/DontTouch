@@ -58,10 +58,10 @@ from pydantic import BaseModel, Field
 # =============================================================================
 
 APP_NAME = "TreControl"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.2"
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 DB_PATH = Path(os.getenv("TRECONTROL_DB", "./data/trecontrol.sqlite3")).expanduser()
-API_HOST = os.getenv("TRECONTROL_API_HOST", "127.0.0.1")
+API_HOST = os.getenv("TRECONTROL_API_HOST", "0.0.0.0")
 API_PORT = int(os.getenv("TRECONTROL_API_PORT", "8765"))
 ONLINE_TIMEOUT_SECONDS = int(os.getenv("TRECONTROL_ONLINE_TIMEOUT", "100"))
 PAIR_CODE_TTL_SECONDS = int(os.getenv("TRECONTROL_PAIR_TTL", "600"))
@@ -91,7 +91,7 @@ PAIR_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # excludes 0/O/1/I
 DEFAULT_MODULES: Dict[str, bool] = {
     "screenshot": True,
     "messages": True,
-    "input_control": True,
+    "input_control": False,
     "processes": True,
     "files": True,
     "settings": True,
@@ -841,6 +841,10 @@ class ShellState(StatesGroup):
     waiting_confirmation = State()
 
 
+class DesktopMessageState(StatesGroup):
+    waiting_text = State()
+
+
 class RenameDeviceState(StatesGroup):
     waiting_name = State()
 
@@ -1253,6 +1257,16 @@ async def callback_device_action(callback: CallbackQuery, state: FSMContext) -> 
         await edit_or_answer(callback, "⏹ Запрос на завершение сессии управления поставлен в очередь.", device_panel_keyboard(device_id))
         return
 
+    if action == "control":
+        await callback.answer("Удалённое управление пока не реализовано.", show_alert=True)
+        if isinstance(callback.message, Message):
+            await callback.message.answer(
+                "🖱 Перехват управления пока недоступен.\n\n"
+                "Передача рабочего стола и события мыши/клавиатуры ещё не реализованы. "
+                "Запрос не ставился в очередь и не отмечался как выполненный."
+            )
+        return
+
     module_key = ACTION_TO_MODULE.get(action)
     if module_key is None:
         await callback.answer("Неизвестное действие.", show_alert=True)
@@ -1280,6 +1294,19 @@ async def callback_device_action(callback: CallbackQuery, state: FSMContext) -> 
             "Введите команду для локального Shell устройства.\n"
             "Она не будет отправлена без следующего подтверждения.\n\n"
             "Для отмены отправьте /cancel.",
+        )
+        return
+
+    if action == "messages":
+        await state.clear()
+        await state.set_state(DesktopMessageState.waiting_text)
+        await state.update_data(device_id=device_id)
+        await callback.answer()
+        await edit_or_answer(
+            callback,
+            "УВЕДОМЛЕНИЕ НА КОМПЬЮТЕР\n\n"
+            "Отправьте текст, который нужно показать на рабочем столе этого ПК.\n"
+            "Лимит: 500 символов. Для отмены отправьте /cancel.",
         )
         return
 
@@ -1400,6 +1427,54 @@ async def callback_device_remove_confirm(callback: CallbackQuery) -> None:
 # =============================================================================
 # Shell flow — OFF by default, local opt-in + Telegram confirmation
 # =============================================================================
+
+
+
+@DP.message(DesktopMessageState.waiting_text)
+async def desktop_message_input(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not message.text:
+        return
+    text = message.text.strip()
+    if not text:
+        await message.answer("Текст уведомления пуст. Введите сообщение или /cancel.")
+        return
+    if len(text) > 500:
+        await message.answer("Слишком длинное сообщение. Максимум 500 символов.")
+        return
+    data = await state.get_data()
+    device_id = data.get("device_id")
+    device = get_owned_device(message.from_user.id, device_id or "")
+    if device is None:
+        await state.clear()
+        await message.answer("Устройство не найдено. Повторите выбор компьютера.", reply_markup=main_menu())
+        return
+    if not device_is_online(device):
+        await state.clear()
+        await message.answer("Устройство не в сети. Уведомление не отправлено.")
+        return
+    if not get_modules(device).get("messages", False):
+        await state.clear()
+        await message.answer(module_disabled_text("messages"))
+        return
+    try:
+        command_id = enqueue_command(
+            message.from_user.id,
+            device_id,
+            "get_messages",
+            {"title": "TreControl", "message": text},
+        )
+    except ValueError as exc:
+        await state.clear()
+        await message.answer(str(exc))
+        return
+    await state.clear()
+    audit(message.from_user.id, device_id, "desktop_notification_queued", f"command_id={command_id}")
+    await message.answer(
+        f"✅ Уведомление отправлено в очередь для «{device_title(device)}».\n"
+        "Оно появится на рабочем столе после получения команды клиентом.",
+        reply_markup=main_menu(),
+    )
+
 
 @DP.message(ShellState.waiting_command)
 async def shell_command_input(message: Message, state: FSMContext) -> None:
