@@ -23,6 +23,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -61,9 +62,10 @@ from pydantic import BaseModel, Field
 # =============================================================================
 
 APP_NAME = "TreControl"
-APP_VERSION = "0.2.5"
+APP_VERSION = "0.2.7"
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 MINIAPP_URL = os.getenv("TRECONTROL_MINIAPP_URL", "").strip()
+MINIAPP_ORIGIN = os.getenv("TRECONTROL_MINIAPP_ORIGIN", "https://dark-art-6e5b.zhilin-makar0009.workers.dev").strip().rstrip("/")
 MINIAPP_INITDATA_MAX_AGE = 600
 DB_PATH = Path(os.getenv("TRECONTROL_DB", "./data/trecontrol.sqlite3")).expanduser()
 API_HOST = os.getenv("TRECONTROL_API_HOST", "0.0.0.0")
@@ -467,6 +469,44 @@ class RegistrationRateLimiter:
 REGISTRATION_LIMITER = RegistrationRateLimiter()
 
 
+class InputAgentPeer:
+    """One locally-enabled Electron input channel for a single device."""
+    def __init__(self, device_id: str, socket: WebSocket):
+        self.device_id = device_id
+        self.socket = socket
+        self.controller: Optional[WebSocket] = None
+        self.ready = asyncio.Event()
+        self.send_lock = asyncio.Lock()
+
+    async def send(self, payload: Dict[str, Any]) -> None:
+        async with self.send_lock:
+            if self.socket.client_state.name != "CONNECTED":
+                raise RuntimeError("Device input socket is disconnected")
+            await self.socket.send_json(payload)
+
+
+INPUT_AGENTS: Dict[str, InputAgentPeer] = {}
+INPUT_TICKETS: Dict[str, Dict[str, Any]] = {}
+INPUT_TICKET_TTL_SECONDS = 20
+INPUT_ALLOWED_KEYS = {
+    *"abcdefghijklmnopqrstuvwxyz0123456789",
+    "space", "enter", "tab", "escape", "backspace", "delete", "insert", "home", "end",
+    "pageup", "pagedown", "up", "down", "left", "right", "capslock", "shift", "right_shift",
+    "control", "left_control", "right_control", "alt", "right_alt", "command", "menu",
+    *[f"f{i}" for i in range(1, 13)],
+    "numpad_0", "numpad_1", "numpad_2", "numpad_3", "numpad_4", "numpad_5",
+    "numpad_6", "numpad_7", "numpad_8", "numpad_9", "numpad_+", "numpad_-",
+    "numpad_*", "numpad_/", "numpad_.", "numpad_lock",
+}
+
+
+def clean_input_tickets() -> None:
+    now = time.time()
+    for key, ticket in list(INPUT_TICKETS.items()):
+        if float(ticket.get("expires_at", 0)) <= now:
+            INPUT_TICKETS.pop(key, None)
+
+
 def auth_device(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(HTTP_BEARER),
 ) -> sqlite3.Row:
@@ -635,6 +675,30 @@ async def miniapp_device_detail(device_id: str, request: Request) -> Dict[str, A
     return {"device": miniapp_device_payload(device)}
 
 
+@API.post("/v1/miniapp/devices/{device_id}/input-ticket")
+async def miniapp_input_ticket(device_id: str, request: Request) -> Dict[str, Any]:
+    """Issue a one-use, short-lived ticket for a locally-enabled input session."""
+    user = auth_miniapp(request)
+    device = miniapp_device_or_404(user["id"], device_id)
+    if not device_is_online(device):
+        raise HTTPException(status_code=409, detail="Устройство не в сети.")
+    if not get_modules(device).get("input_control", False):
+        raise HTTPException(status_code=403, detail="Перехват управления выключен владельцем компьютера в TreControl.")
+    peer = INPUT_AGENTS.get(device_id)
+    if peer is None or peer.socket.client_state.name != "CONNECTED":
+        raise HTTPException(status_code=409, detail="Клиент управления не подключён. Проверьте локальное разрешение и соединение TreControl.")
+    if peer.controller is not None:
+        raise HTTPException(status_code=409, detail="У этого компьютера уже есть активная сессия управления.")
+    clean_input_tickets()
+    ticket = secrets.token_urlsafe(32)
+    INPUT_TICKETS[ticket] = {
+        "device_id": device_id,
+        "owner_tg_id": int(user["id"]),
+        "expires_at": time.time() + INPUT_TICKET_TTL_SECONDS,
+    }
+    return {"ticket": ticket, "expires_in": INPUT_TICKET_TTL_SECONDS, "transport": "websocket"}
+
+
 @API.post("/v1/miniapp/devices/{device_id}/commands")
 async def miniapp_enqueue_command(device_id: str, body: MiniAppCommandRequest, request: Request) -> Dict[str, Any]:
     user = auth_miniapp(request)
@@ -731,6 +795,211 @@ async def miniapp_command_status(command_id: str, request: Request) -> Dict[str,
         "status": row["status"], "result_text": row["result_text"] or "",
         "created_at": float(row["created_at"]), "updated_at": float(row["updated_at"]),
     }
+
+
+def device_from_websocket_token(raw_token: str) -> Optional[sqlite3.Row]:
+    if not raw_token or len(raw_token) > 256:
+        return None
+    token_hash = sha256_text(raw_token)
+    with db_conn() as db:
+        return db.execute("SELECT * FROM devices WHERE token_hash = ?", (token_hash,)).fetchone()
+
+
+def validate_input_packet(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid input packet")
+    kind = raw.get("type")
+    if kind == "release_all":
+        return {"type": "release_all"}
+    if kind == "move":
+        dx, dy = raw.get("dx"), raw.get("dy")
+        if isinstance(dx, bool) or isinstance(dy, bool) or not isinstance(dx, (int, float)) or not isinstance(dy, (int, float)):
+            raise ValueError("Invalid pointer delta")
+        if not math.isfinite(float(dx)) or not math.isfinite(float(dy)):
+            raise ValueError("Invalid pointer delta")
+        return {"type": "move", "dx": max(-400.0, min(400.0, float(dx))), "dy": max(-400.0, min(400.0, float(dy)))}
+    if kind == "scroll":
+        dx, dy = raw.get("dx", 0), raw.get("dy", 0)
+        if isinstance(dx, bool) or isinstance(dy, bool) or not isinstance(dx, (int, float)) or not isinstance(dy, (int, float)):
+            raise ValueError("Invalid scroll delta")
+        if not math.isfinite(float(dx)) or not math.isfinite(float(dy)):
+            raise ValueError("Invalid scroll delta")
+        return {"type": "scroll", "dx": max(-20.0, min(20.0, float(dx))), "dy": max(-20.0, min(20.0, float(dy)))}
+    if kind == "button":
+        button, state = raw.get("button"), raw.get("state")
+        if button not in {"left", "middle", "right", "back", "forward"} or state not in {"down", "up", "click"}:
+            raise ValueError("Invalid mouse button event")
+        return {"type": "button", "button": button, "state": state}
+    if kind == "key":
+        key, action = raw.get("key"), raw.get("action")
+        if not isinstance(key, str) or key.lower() not in INPUT_ALLOWED_KEYS or action not in {"down", "up", "tap"}:
+            raise ValueError("Unsupported key event")
+        return {"type": "key", "key": key.lower(), "action": action}
+    raise ValueError("Unsupported input packet type")
+
+
+@API.websocket("/v1/device/input")
+async def device_input_socket(websocket: WebSocket) -> None:
+    auth = websocket.headers.get("authorization", "")
+    scheme, _, raw_token = auth.partition(" ")
+    if scheme.lower() != "bearer":
+        await websocket.close(code=4401, reason="Missing device token")
+        return
+    device = device_from_websocket_token(raw_token.strip())
+    if device is None:
+        await websocket.close(code=4401, reason="Invalid device token")
+        return
+    if not get_modules(device).get("input_control", False):
+        await websocket.close(code=4403, reason="Input module is disabled locally")
+        return
+
+    await websocket.accept()
+    device_id = str(device["device_id"])
+    peer = InputAgentPeer(device_id, websocket)
+    previous = INPUT_AGENTS.get(device_id)
+    if previous is not None:
+        try:
+            if previous.controller is not None:
+                await previous.controller.close(code=4001, reason="Device agent reconnected")
+            await previous.socket.close(code=4001, reason="Device agent reconnected")
+        except Exception:
+            pass
+    INPUT_AGENTS[device_id] = peer
+    await websocket.send_json({"type": "agent_connected"})
+    log.info("Input agent connected: device=%s", device_id)
+
+    try:
+        while True:
+            message = await websocket.receive_json()
+            if not isinstance(message, dict):
+                continue
+            kind = message.get("type")
+            if kind == "ping":
+                await peer.send({"type": "pong"})
+            elif kind == "session_ready":
+                peer.ready.set()
+                if peer.controller is not None:
+                    await peer.controller.send_json({"type": "session_ready"})
+            elif kind == "agent_error":
+                if peer.controller is not None:
+                    await peer.controller.send_json({"type": "agent_error", "message": str(message.get("message", "Input backend error"))[:240]})
+            elif kind == "pong":
+                continue
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        log.exception("Input agent socket failed: device=%s", device_id)
+    finally:
+        if INPUT_AGENTS.get(device_id) is peer:
+            INPUT_AGENTS.pop(device_id, None)
+        controller = peer.controller
+        peer.controller = None
+        peer.ready.clear()
+        if controller is not None:
+            try:
+                await controller.close(code=1011, reason="Device agent disconnected")
+            except Exception:
+                pass
+        log.info("Input agent disconnected: device=%s", device_id)
+
+
+@API.websocket("/v1/miniapp/input")
+async def miniapp_input_socket(websocket: WebSocket) -> None:
+    origin = websocket.headers.get("origin", "").rstrip("/")
+    if not MINIAPP_ORIGIN or origin != MINIAPP_ORIGIN:
+        await websocket.close(code=4403, reason="Origin forbidden")
+        return
+    ticket_value = websocket.query_params.get("ticket", "")
+    ticket = INPUT_TICKETS.pop(ticket_value, None) if ticket_value else None
+    if not ticket or float(ticket.get("expires_at", 0)) <= time.time():
+        await websocket.close(code=4401, reason="Input ticket expired")
+        return
+    device_id = str(ticket.get("device_id", ""))
+    with db_conn() as db:
+        device = db.execute("SELECT * FROM devices WHERE device_id = ? AND owner_tg_id = ?", (device_id, int(ticket["owner_tg_id"]))).fetchone()
+    if device is None or not device_is_online(device) or not get_modules(device).get("input_control", False):
+        await websocket.close(code=4403, reason="Device or local input permission unavailable")
+        return
+    peer = INPUT_AGENTS.get(device_id)
+    if peer is None or peer.socket.client_state.name != "CONNECTED":
+        await websocket.close(code=4404, reason="Input agent is not connected")
+        return
+    if peer.controller is not None:
+        await websocket.close(code=4409, reason="This device already has an active controller")
+        return
+
+    # Reserve the controller slot before yielding to the ASGI handshake so two
+    # concurrent Mini App connections cannot both pass the single-controller check.
+    peer.controller = websocket
+    try:
+        await websocket.accept()
+    except Exception:
+        if peer.controller is websocket:
+            peer.controller = None
+        raise
+    peer.ready.clear()
+    rate_started = time.monotonic()
+    rate_count = 0
+    try:
+        await peer.send({"type": "session_start"})
+        try:
+            await asyncio.wait_for(peer.ready.wait(), timeout=6)
+        except asyncio.TimeoutError:
+            await websocket.send_json({"type": "agent_error", "message": "Electron не подтвердил готовность управления."})
+            await websocket.close(code=1011, reason="Agent did not become ready")
+            return
+        await websocket.send_json({"type": "connected", "device_id": device_id})
+        log.info("Remote input session started: device=%s owner=%s", device_id, ticket["owner_tg_id"])
+
+        async def keepalive() -> None:
+            while True:
+                await asyncio.sleep(15)
+                await websocket.send_json({"type": "ping"})
+
+        keepalive_task = asyncio.create_task(keepalive())
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                if len(raw_text) > 1024:
+                    await websocket.close(code=1009, reason="Input packet too large")
+                    break
+                try:
+                    raw_message = json.loads(raw_text)
+                    if isinstance(raw_message, dict) and raw_message.get("type") == "pong":
+                        continue
+                    packet = validate_input_packet(raw_message)
+                except (ValueError, json.JSONDecodeError) as exc:
+                    await websocket.close(code=1008, reason=str(exc)[:120])
+                    break
+                now = time.monotonic()
+                if now - rate_started >= 1:
+                    rate_started = now
+                    rate_count = 0
+                rate_count += 1
+                if rate_count > 90:
+                    await websocket.close(code=1008, reason="Input rate limit exceeded")
+                    break
+                await peer.send(packet)
+        finally:
+            keepalive_task.cancel()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        log.exception("Mini App input socket failed: device=%s", device_id)
+        try:
+            await websocket.close(code=1011, reason="Input transport failed")
+        except Exception:
+            pass
+    finally:
+        if peer.controller is websocket:
+            peer.controller = None
+            peer.ready.clear()
+            try:
+                await peer.send({"type": "session_stop"})
+                await peer.send({"type": "release_all"})
+            except Exception:
+                pass
+        log.info("Remote input session stopped: device=%s", device_id)
 
 
 @API.post("/v1/device/register")
@@ -1504,13 +1773,26 @@ async def callback_device_action(callback: CallbackQuery, state: FSMContext) -> 
         return
 
     if action == "control":
-        await callback.answer("Удалённое управление пока не реализовано.", show_alert=True)
-        if isinstance(callback.message, Message):
-            await callback.message.answer(
-                "🖱 Перехват управления пока недоступен.\n\n"
-                "Передача рабочего стола и события мыши/клавиатуры ещё не реализованы. "
-                "Запрос не ставился в очередь и не отмечался как выполненный."
-            )
+        if not device_is_online(device):
+            await callback.answer("Устройство не в сети.", show_alert=True)
+            return
+        if not get_modules(device).get("input_control", False):
+            await callback.answer("Модуль выключен локальным владельцем.", show_alert=True)
+            if isinstance(callback.message, Message):
+                await callback.message.answer(module_disabled_text("input_control"))
+            return
+        if not MINIAPP_URL:
+            await callback.answer("Mini App ещё не настроен.", show_alert=True)
+            return
+        await callback.answer("Откройте панель управления.")
+        launch_keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Открыть TreControl", web_app=WebAppInfo(url=MINIAPP_URL))]]
+        )
+        await edit_or_answer(
+            callback,
+            "🖱 Модуль ввода разрешён локально. Откройте Mini App и выберите это устройство — подключение тачпада и клавиатуры выполнится через отдельную WebSocket-сессию.",
+            launch_keyboard,
+        )
         return
 
     module_key = ACTION_TO_MODULE.get(action)
@@ -1919,6 +2201,10 @@ async def run() -> None:
             log_level="warning",
             access_log=False,
             server_header=False,
+            ws="websockets",
+            ws_max_size=4096,
+            ws_max_queue=16,
+            workers=1,
         )
     )
 
