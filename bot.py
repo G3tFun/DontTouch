@@ -62,7 +62,7 @@ from pydantic import BaseModel, Field
 # =============================================================================
 
 APP_NAME = "TreControl"
-APP_VERSION = "0.2.7"
+APP_VERSION = "0.2.8"
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 MINIAPP_URL = os.getenv("TRECONTROL_MINIAPP_URL", "").strip()
 MINIAPP_ORIGIN = os.getenv("TRECONTROL_MINIAPP_ORIGIN", "https://dark-art-6e5b.zhilin-makar0009.workers.dev").strip().rstrip("/")
@@ -938,8 +938,6 @@ async def miniapp_input_socket(websocket: WebSocket) -> None:
             peer.controller = None
         raise
     peer.ready.clear()
-    rate_started = time.monotonic()
-    rate_count = 0
     try:
         await peer.send({"type": "session_start"})
         try:
@@ -970,14 +968,6 @@ async def miniapp_input_socket(websocket: WebSocket) -> None:
                     packet = validate_input_packet(raw_message)
                 except (ValueError, json.JSONDecodeError) as exc:
                     await websocket.close(code=1008, reason=str(exc)[:120])
-                    break
-                now = time.monotonic()
-                if now - rate_started >= 1:
-                    rate_started = now
-                    rate_count = 0
-                rate_count += 1
-                if rate_count > 90:
-                    await websocket.close(code=1008, reason="Input rate limit exceeded")
                     break
                 await peer.send(packet)
         finally:
